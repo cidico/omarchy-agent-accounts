@@ -128,16 +128,37 @@ user's permissions. Specifically, it:
 
 ## Optional: status line
 
-`extras/claude-statusline.sh` is the author's Claude Code status line: model,
-git, context, and 5h/7d/Fable meters. It shares the widget's cache, lock and
-backoff. To use it, copy it to `~/.claude/` and point `statusLine` at it in each
-account's `settings.json`:
+`extras/claude-statusline.sh` is the author's Claude Code status line: account,
+folder and git, model and effort, context, 5h/7d/Fable meters, the prompt cache
+timer, the session cost and, last, what the session is doing right now and for
+how long: thinking, running a tool ("rodando: Run backend tests"), waiting for
+you (a permission or a question), background agents still running, or done.
+A subagent stuck on a permission prompt shows up there too. It shares the
+widget's cache, lock and backoff. Its labels are in Brazilian Portuguese.
 
-```json
-"statusLine": { "type": "command", "command": "~/.claude/claude-statusline.sh", "refreshInterval": 10 }
+The activity segment comes from `extras/claude-activity.sh`, which Claude Code
+hooks call on every event that changes what the session is doing; it keeps one
+small state file per session in `$XDG_RUNTIME_DIR/claude-activity/`. To install
+both, copy them to `~/.claude/` and wire the status line and the hooks into every
+account:
+
+```bash
+cp extras/claude-statusline.sh extras/claude-activity.sh ~/.claude/
+for dir in ~/.claude ~/.claude-*/; do
+  [ -f "$dir/.credentials.json" ] || continue
+  f="${dir%/}/settings.json"; [ -f "$f" ] || echo '{}' > "$f"
+  jq '.statusLine = {type: "command", command: "~/.claude/claude-statusline.sh", refreshInterval: 2}
+    | .hooks = (reduce ("SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse", "PostToolUse",
+        "PostToolUseFailure", "PermissionRequest", "PreCompact", "PostCompact", "SubagentStart",
+        "SubagentStop", "Stop", "StopFailure") as $e (.hooks // {};
+      .[$e] = ((.[$e] // []) | map(select(any(.hooks[]?; .command == "~/.claude/claude-activity.sh") | not))
+        + [{hooks: [{type: "command", command: "~/.claude/claude-activity.sh", timeout: 5}]}])))' \
+    "$f" > "$f.new" && mv "$f.new" "$f"
+done
 ```
 
-It needs `jq`, `curl` and `git`.
+Running it again changes nothing. Open sessions pick the hooks up on their own.
+It needs `jq`, `curl`, `git` and a Nerd Font in the terminal for the icons.
 
 ## IPC
 

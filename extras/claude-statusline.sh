@@ -1,18 +1,20 @@
 #!/usr/bin/env bash
-# Claude Code status line: folder, git, model+effort, context, 5h window, weekly usage
+# Claude Code status line: account | folder+git | model (effort) | context | 5h | 7d | Fable 7d | prompt cache | cost | activity
+# Icons come from the terminal's Nerd Font (JetBrainsMono Nerd Font); the session name stays where /rename shows it
 input=$(cat)
 j() { jq -r "$1 // empty" <<<"$input" 2>/dev/null; }
 # Account of the running session: a second account runs with CLAUDE_CONFIG_DIR=~/.claude-<name>, the default uses ~/.claude
-cfg=${CLAUDE_CONFIG_DIR:-$HOME/.claude}; acct=$(basename "$cfg"); acct=${acct#.}
+cfg=${CLAUDE_CONFIG_DIR:-$HOME/.claude}; acct=$(basename "$cfg"); acct=${acct#.}; label=$acct
 
 cwd=$(j '.workspace.current_dir'); [ -z "$cwd" ] && cwd=$(j '.cwd')
 model=$(j '.model.display_name')
 effort=$(j '.effort.level'); [ -z "$effort" ] && effort=$(j '.effort')
 [ -z "$effort" ] && effort=$(jq -r '.effortLevel // empty' "$cfg/settings.json" 2>/dev/null)
-ctx=$(j '.context_window.used_percentage')
+fast=$(j '.fast_mode'); agent=$(j '.agent.name'); style=$(j '.output_style.name');
+ctx=$(j '.context_window.used_percentage'); ctxsize=$(j '.context_window.context_window_size')
+ctxtok=$(j '.context_window.current_usage | (.input_tokens + .cache_creation_input_tokens + .cache_read_input_tokens)')
 cost=$(j '.cost.total_cost_usd')
-perm=$(j '.permission_mode'); [ -z "$perm" ] && perm=$(j '.permissionMode')
-[ -z "$perm" ] && perm=$(jq -r '.permissions.defaultMode // empty' "$cfg/settings.json" 2>/dev/null)
+cwarm=$(j '.prompt_cache.warm | tostring'); cexp=$(j '.prompt_cache.expires_at'); creq=$(j '.prompt_cache.requests')
 wt=$(j '.worktree.name'); [ -z "$wt" ] && wt=$(j '.workspace.git_worktree')
 h5=$(j '.rate_limits.five_hour.used_percentage'); h5r=$(j '.rate_limits.five_hour.resets_at')
 d7=$(j '.rate_limits.seven_day.used_percentage'); d7r=$(j '.rate_limits.seven_day.resets_at')
@@ -65,52 +67,114 @@ fb=$(jq -r '[.limits[]? | select(.kind=="weekly_scoped" and .scope.model.display
 fbp=${fb%% *}; fbr=""
 [ -n "${fb#* }" ] && [ "${fb#* }" != "$fb" ] && fbr=$(date -d "${fb#* }" +%s 2>/dev/null)
 
-R=$'\e[0m'; DIM=$'\e[2m'; CY=$'\e[36m'; BCY=$'\e[1;36m'; ICY=$'\e[3;36m'
-GRN=$'\e[32m'; YEL=$'\e[33m'; RED=$'\e[31m'
+# Fixed 256-color codes: the Omarchy theme remaps the 16 ANSI colors (its "green" is amber, its "yellow" dark red)
+c256() { printf '\e[38;5;%sm' "$1"; }
+R=$'\e[0m'; DIM=$'\e[2m'; B=$'\e[1m'; I=$'\e[3m'
+GRN=$(c256 114); AMB=$(c256 214); RED=$(c256 203); TRK=$(c256 238); GRY=$(c256 244)
+BLU=$(c256 111); LAV=$(c256 183); CYN=$(c256 117); ORG=$(c256 215); MNY=$(c256 150)
+SEP=" $(c256 240)│$R "
+CLK='󰥔 '
+now=$(date +%s)
 
-color() { local p=${1%.*}; if [ "$p" -ge 85 ]; then printf %s "$RED"; elif [ "$p" -ge 60 ]; then printf %s "$YEL"; else printf %s "$GRN"; fi; }
-bar() { local p=${1%.*} w=8 f i s=""; f=$(( (p*w+50)/100 )); [ $f -gt $w ] && f=$w
-  for ((i=0;i<w;i++)); do [ $i -lt $f ] && s+="█" || s+="░"; done; printf %s "$s"; }
-until_reset() { local t=$(( $1 - $(date +%s) )); [ $t -le 0 ] && { printf now; return; }
+color() { local p=${1%.*}; if [ "$p" -ge 85 ]; then printf %s "$RED"; elif [ "$p" -ge 60 ]; then printf %s "$AMB"; else printf %s "$GRN"; fi; }
+bar() { local p=${1%.*} w=6 f i s=""; f=$(( (p*w+50)/100 )); [ $f -gt $w ] && f=$w; [ $p -gt 0 ] && [ $f -eq 0 ] && f=1
+  s+=$(color "$1"); for ((i=0;i<f;i++)); do s+="━"; done; s+=$TRK; for ((;i<w;i++)); do s+="━"; done; printf %s "$s$R"; }
+until_reset() { local t=$(( $1 - now )); [ $t -le 0 ] && { printf agora; return; }
   local d=$((t/86400)) h=$(( (t%86400)/3600 )) m=$(( (t%3600)/60 ))
-  if [ $d -gt 0 ]; then printf '%dd %dh' $d $h; elif [ $h -gt 0 ]; then printf '%dh %02dm' $h $m; else printf '%dm' $m; fi; }
-meter() { # label pct resets_at
-  [ -z "$2" ] && return
-  printf ' %s│%s %s%s %s%s %s%.0f%%%s' "$DIM" "$R" "$DIM$1$R" "" "$(color "$2")" "$(bar "$2")" "$(color "$2")" "$2" "$R"
-  [ -n "$3" ] && printf '%s reseta em %s%s' "$DIM" "$(until_reset "$3")" "$R"; }
+  if [ $d -gt 0 ]; then printf '%dd%dh' $d $h; elif [ $h -gt 0 ]; then printf '%dh%02dm' $h $m; else printf '%dm' $m; fi; }
+ktok() { local n=$1
+  if [ "$n" -ge 1000000 ]; then awk -v n="$n" 'BEGIN { v = n / 1e6; printf (v == int(v) ? "%dM" : "%.1fM"), v }'
+  elif [ "$n" -ge 1000 ]; then printf '%dk' $(( (n + 500) / 1000 )); else printf '%d' "$n"; fi; }
+# label label_color pct resets_at [compact]: compact drops the bar and shows the reset only once the limit gets close
+meter() { [ -z "$3" ] && return
+  local p=${3%.*}
+  if [ -n "$5" ]; then printf '%s%s%s %s%d%%%s' "$2" "$1" "$R" "$(color "$3")" "$p" "$R"
+  else printf '%s%s%s %s %s%d%%%s' "$2" "$1" "$R" "$(bar "$3")" "$(color "$3")" "$p" "$R"; fi
+  [ -n "$4" ] && { [ -z "$5" ] || [ "$p" -ge 50 ]; } && printf ' %s%s%s%s' "$GRY" "$CLK" "$(until_reset "$4")" "$R"; }
+join() { local out="" s; for s in "$@"; do [ -n "$s" ] && out+="${out:+$SEP}$s"; done; printf '%s\n' "$out"; }
 
-# model + effort
-printf '%s%s%s' "$BCY" "${model:-?}" "$R"
-[ -n "$effort" ] && printf ' %s%s%s' "$ICY" "$effort" "$R"
+# account: a colored tag, teal for the default ~/.claude and gold for any other
+[ "$acct" = claude ] && AC=$'\e[1;38;5;232;48;5;109m' || AC=$'\e[1;38;5;232;48;5;179m'
+acct_seg="$AC $label $R"
 
-# folder + git
-printf ' %s│%s ' "$DIM" "$R"
+# folder + git: repository blue, worktree amber, branch lavender, pending changes orange
 g() { git -C "$cwd" --no-optional-locks "$@" 2>/dev/null; }
 root=$(g rev-parse --show-toplevel)
 if [ -n "$root" ]; then
-  rel="${cwd#$root}"; rel="${rel#/}"
-  printf '%s%s%s' "$BCY" "$(basename "$root")" "$R"; [ -n "$rel" ] && printf '%s/%s%s' "$CY" "$rel" "$R"
-  if [ -z "$wt" ] && [ "$(g rev-parse --git-dir)" != "$(g rev-parse --git-common-dir)" ]; then wt=$(basename "$root"); fi
-  b=$(g symbolic-ref --short HEAD || g rev-parse --short HEAD); printf ' %s%s%s' "$ICY" "$b" "$R"
-  [ -n "$wt" ] && printf ' %s⎇ %s%s' "$YEL" "$wt" "$R"
-  s=""; c=$(g rev-list --left-right --count '@{upstream}...HEAD')
+  rel="${cwd#$root}"; rel="${rel#/}"; proj=$(basename "$root")
+  # Inside a linked worktree, name the main repository and then the worktree
+  dirs=$(g rev-parse --path-format=absolute --git-dir --git-common-dir); common=${dirs##*$'\n'}
+  if [ "${dirs%%$'\n'*}" != "$common" ]; then proj=$(basename "$(dirname "$common")"); [ -z "$wt" ] && wt=$(basename "$root"); fi
+  git_seg="$B$BLU$proj$R"; [ -n "$wt" ] && git_seg+=" $AMB󰙅 $wt$R"; [ -n "$rel" ] && git_seg+="$BLU$DIM/$rel$R"
+  b=$(g symbolic-ref --short HEAD || g rev-parse --short HEAD); git_seg+=" $LAV $I$b$R"
+  c=$(g rev-list --left-right --count '@{upstream}...HEAD')
   if [ -n "$c" ]; then bh=${c%%[[:space:]]*}; ah=${c##*[[:space:]]}
-    [ "$ah" -gt 0 ] && s+="⇡$ah"; [ "$bh" -gt 0 ] && s+="⇣$bh"; fi
-  n=$(g status --porcelain | wc -l); [ "$n" -gt 0 ] && s+=" ±$n"
-  [ -n "$s" ] && printf ' %s%s%s' "$CY" "$s" "$R"
+    [ "$ah" -gt 0 ] && git_seg+=" $CYN↑$ah$R"; [ "$bh" -gt 0 ] && git_seg+=" $CYN↓$bh$R"; fi
+  n=$(g status --porcelain | wc -l); [ "$n" -gt 0 ] && git_seg+=" $ORG±$n$R"
 else
-  printf '%s%s%s' "$CY" "${cwd/#$HOME/~}" "$R"
+  git_seg="$BLU${cwd/#$HOME/~}$R"
 fi
 
-[ -n "$perm" ] && [ "$perm" != "default" ] && printf ' %s(%s)%s' "$DIM" "$perm" "$R"
+# model (effort): each model family and each effort level has its own color
+case $model in *Fable*) mc=213 ;; *Opus*) mc=216 ;; *Sonnet*) mc=117 ;; *Haiku*) mc=151 ;; *) mc=252 ;; esac
+case $effort in low) ec=245 ;; medium) ec=151 ;; high) ec=222 ;; xhigh) ec=215 ;; max) ec=203 ;; *) ec=245 ;; esac
+model_seg="$B$(c256 $mc)${model:-?}$R"
+[ -n "$effort" ] && model_seg+=" $I$(c256 $ec)($effort)$R"
+[ "$fast" = true ] && model_seg+=" $AMB⚡fast$R"
+[ -n "$agent" ] && model_seg+=" $CYN@$agent$R"
+[ -n "$style" ] && [ "$style" != default ] && model_seg+=" $LAV✦$style$R"
 
+# context and limits: green, amber from 60%, red from 85%
+ctx_seg=""
 if [ -n "$ctx" ]; then
   ci=${ctx%.*}
-  if [ "$ci" -ge 80 ]; then printf ' %s│%s %s\e[1m⚠ ctx %s%% — /compact%s' "$DIM" "$R" "$RED" "$ci" "$R"
-  else printf ' %s│%s %sctx%s %s%s%%%s' "$DIM" "$R" "$DIM" "$R" "$(color "$ctx")" "$ci" "$R"; fi
+  [ -z "$ctxtok" ] && [ -n "$ctxsize" ] && ctxtok=$(( ci * ctxsize / 100 ))
+  tok=""; [ -n "$ctxtok" ] && [ -n "$ctxsize" ] && tok=" $GRY$(ktok "$ctxtok")/$(ktok "$ctxsize")$R"
+  if [ "$ci" -ge 80 ]; then ctx_seg="$B$RED⚠ ctx $ci% — /compact$R$tok"
+  else ctx_seg="${CYN}ctx$R $(bar "$ctx") $(color "$ctx")$ci%$R$tok"; fi
 fi
-meter "5h" "$h5" "$h5r"
-meter "7d" "$d7" "$d7r"
-meter "Fable 7d" "$fbp" "$fbr"
-[ -n "$cost" ] && printf ' %s│%s %s$%.2f%s' "$DIM" "$R" "$CY" "$cost" "$R"
-echo
+
+# Fable gets the full meter only while it is the session model
+case $model in *Fable*) fable_seg=$(meter "Fable 7d" "$(c256 213)" "$fbp" "$fbr") ;; *) fable_seg=$(meter "Fable" "$(c256 213)" "$fbp" "$fbr" compact) ;; esac
+
+# Prompt cache: time left before the next message has to rebuild it
+cache_seg=""
+if [ "${creq:-0}" -gt 0 ]; then
+  left=$(( ${cexp:-0} - now ))
+  if [ "$cwarm" = true ] && [ "$left" -gt 0 ]; then
+    [ "$left" -gt 300 ] && cc=$GRN || cc=$AMB
+    cache_seg="${CYN}cache$R $cc$(until_reset "$cexp")$R"
+  elif [ "$cwarm" = false ] || [ "$left" -le 0 ]; then
+    cache_seg="${CYN}cache$R ${RED}frio$R"
+  fi
+fi
+
+cost_seg=""; [ -n "$cost" ] && cost_seg=$(printf '%s$%.2f%s' "$MNY" "$cost" "$R")
+
+# Activity: what the session is doing now, written by claude-activity.sh from the hooks, and for how long
+act_seg=""; sid=$(j '.session_id'); adir=${XDG_RUNTIME_DIR:-/tmp}/claude-activity
+if [ -n "$sid" ] && [ -f "$adir/$sid.state" ]; then
+  IFS=$'\x1f' read -r at kind text < "$adir/$sid.state"
+  # An interrupted turn fires no hook: the transcript's last message is then the interruption itself
+  tp=$(j '.transcript_path')
+  if { [ "$kind" = think ] || [ "$kind" = tool ]; } && [ -f "$tp" ] && [ "$(tail -n 8 "$tp" | jq -rR 'fromjson?
+      | select(.type == "user" or .type == "assistant")
+      | if .type == "user" and (.message.content | if type == "array" then .[0].text? // "" else tostring end
+          | startswith("[Request interrupted by user")) then "int" else "no" end' 2>/dev/null | tail -n1)" = int ]; then
+    kind=idle; text="interrompido — sua vez"; at=$(stat -c %Y "$tp")
+  fi
+  case $kind in
+    think) ic=$'\U000F09D1'; kc=$LAV ;; tool) ic=$'\U000F0493'; kc=$BLU ;; wait) ic=$'\U000F009E'; kc=$B$RED ;;
+    bg) ic=$'\U000F051F'; kc=$AMB ;; err) ic=$'\U000F0026'; kc=$B$RED ;; *) ic=$'\U000F05E0'; kc=$GRN ;;
+  esac
+  t=$(( now - ${at:-$now} )); [ $t -lt 0 ] && t=0
+  if [ $t -lt 60 ]; then el="${t}s"; elif [ $t -lt 3600 ]; then el=$(printf '%dm%02ds' $((t/60)) $((t%60))); else el=$(printf '%dh%02dm' $((t/3600)) $((t%3600/60))); fi
+  act_seg="$kc$ic $text$R $GRY$el$R"
+  # Subagents still running, and any of them stuck on a permission prompt nobody sees
+  nag=0; await=""
+  for f in "$adir/$sid.agents"/*; do [ -f "$f" ] || continue; nag=$((nag+1)); IFS=$'\x1f' read -r ast atx < "$f"; [ "$ast" = wait ] && await=$atx; done
+  [ $nag -gt 0 ] && [ "$kind" != bg ] && act_seg+=" $CYN"$'\U000F06A9'" $nag$R"
+  [ -n "$await" ] && act_seg+=" $B$RED"$'\U000F009E'" agente pede permissão: $await$R"
+fi
+
+join "$acct_seg" "$git_seg" "$model_seg" "$ctx_seg" "$(meter 5h "$CYN" "$h5" "$h5r")" "$(meter 7d "$CYN" "$d7" "$d7r")" "$fable_seg" "$cache_seg" "$cost_seg" "$act_seg"
