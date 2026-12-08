@@ -27,6 +27,7 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -47,11 +48,17 @@ USAGE_DIR = STATE_ROOT / "omarchy" / "agents" / "usage"
 WORK_ROOT = Path(os.environ.get("XDG_CACHE_HOME") or HOME / ".cache") / PLUGIN_ID
 STATUSLINE_CACHE = HOME / ".cache"
 HISTORY_DIR = HOME / ".local" / "state"
-USAGE_ENDPOINT = "https://api.anthropic.com/api/oauth/usage"
+# cedar_ember=1 adds the limit resets the account can still claim; the endpoint
+# fills that block only for Claude Code's own User-Agent (cli_user_agent).
+USAGE_ENDPOINT = "https://api.anthropic.com/api/oauth/usage?cedar_ember=1"
 STOCK_UPDATE = "omarchy-agent-usage-update"
 STOCK_CLAUDE = "omarchy-agent-usage-claude"
+LOCAL_AGY = Path(__file__).resolve().parent / "agents-usage-agy"
 
 
+# Bumped when periods.json would hold numbers counted differently (2: shared
+# projects/ split per account).
+PERIODS_VERSION = 2
 PROBE_MIN_AGE = 1800         # seconds a cached payload must age before we query ourselves
 PROBE_MIN_AGE_FORCED = 300   # ... or when someone pressed refresh
 WEEK = 7 * 24 * 3600
@@ -170,8 +177,79 @@ def load_accounts(raw: str) -> list[dict[str, Any]]:
       # Same derivation as extras/claude-statusline.sh: basename of the dir, minus the dot.
       "cacheKey": real.name.lstrip("."),
       "ownsExtras": index == 0,
+      "owners": None,
     })
+  assign_shared_sessions(out)
   return out
+
+
+def assign_shared_sessions(accounts: list[dict[str, Any]]) -> None:
+  """Split a projects/ that several accounts share by session.
+
+  Config dirs often symlink projects/ to one common place so a session can be
+  resumed from either account. Read as is, every account would then count
+  every transcript. Each account keeps its own session-env/<session id>, so
+  that decides the owner; a session no account claims goes to the first
+  account of the group.
+  """
+  groups: dict[Path, list[dict[str, Any]]] = {}
+  for account in accounts:
+    groups.setdefault((account["dir"] / "projects").resolve(), []).append(account)
+  for group in groups.values():
+    if len(group) < 2:
+      continue
+    owners: dict[str, str] = {}
+    for account in group:
+      try:
+        for entry in (account["dir"] / "session-env").iterdir():
+          owners.setdefault(entry.name, account["id"])
+      except OSError:
+        pass
+    for account in group:
+      account["owners"] = owners
+      account["fallbackOwner"] = group[0]["id"]
+
+
+def owned_projects(account: dict[str, Any]) -> Path:
+  """The account's projects/, or a mirror of only its own transcripts when shared.
+
+  The mirror holds real directories and file symlinks: rglob, ours and the
+  stock collector's, does not descend into symlinked directories.
+  """
+  real = (account["dir"] / "projects").resolve()
+  owners = account.get("owners")
+  if owners is None:
+    return real
+  if account.get("_projects"):
+    return account["_projects"]
+  base = WORK_ROOT / account["id"]
+  target = base / "projects"
+  base.mkdir(parents=True, exist_ok=True)
+  staging = Path(tempfile.mkdtemp(dir=base, prefix=".projects."))
+  for path in real.rglob("*.jsonl") if real.is_dir() else []:
+    rel = path.relative_to(real)
+    # <project>/<session>.jsonl or <project>/<session>/subagents/<agent>.jsonl
+    if len(rel.parts) < 2:
+      continue
+    session = rel.parts[1].removesuffix(".jsonl")
+    if owners.get(session, account["fallbackOwner"]) != account["id"]:
+      continue
+    link = staging / rel
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(path)
+  # Swap the fresh mirror in; a concurrent run may beat us to it, and then
+  # its mirror (built from the same files) serves just as well.
+  old = Path(tempfile.mkdtemp(dir=base, prefix=".projects.old."))
+  try:
+    if target.is_symlink() or target.exists():
+      target.rename(old / "projects")
+    staging.rename(target)
+  except OSError:
+    pass
+  shutil.rmtree(staging, ignore_errors=True)
+  shutil.rmtree(old, ignore_errors=True)
+  account["_projects"] = target
+  return target
 
 
 def open_sessions() -> dict[str, int]:
@@ -228,7 +306,8 @@ def shadow_config(account: dict[str, Any]) -> Path:
   shadow = WORK_ROOT / account["id"] / "cfg"
   shadow.mkdir(parents=True, exist_ok=True)
   for name in ("projects", "stats-cache.json", "history.jsonl"):
-    link, target = shadow / name, account["dir"] / name
+    link = shadow / name
+    target = owned_projects(account) if name == "projects" else account["dir"] / name
     if link.is_symlink() and os.readlink(link) == str(target):
       continue
     if link.is_symlink() or link.exists():
@@ -329,6 +408,15 @@ def attempt_blocked(attempt: Path) -> bool:
     return False
 
 
+def cli_user_agent() -> str:
+  try:
+    out = subprocess.run(["claude", "--version"], capture_output=True, text=True, timeout=5).stdout
+  except (OSError, subprocess.SubprocessError):
+    out = ""
+  match = re.match(r"\s*(\d+\.\d+\.\d+)", out)
+  return f"claude-cli/{match.group(1)} (external, cli)" if match else "claude-code"
+
+
 def maybe_probe(account: dict[str, Any], token: str, force: bool) -> None:
   paths = statusline_paths(account)
   min_age = PROBE_MIN_AGE_FORCED if force else PROBE_MIN_AGE
@@ -352,7 +440,7 @@ def maybe_probe(account: dict[str, Any], token: str, force: bool) -> None:
     request = urllib.request.Request(USAGE_ENDPOINT, headers={
       "Authorization": "Bearer " + token,
       "anthropic-beta": "oauth-2025-04-20",
-      "User-Agent": "claude-code",
+      "User-Agent": cli_user_agent(),
       "Accept": "application/json",
     })
     code = 0
@@ -428,6 +516,30 @@ def payload_limits(payload: dict[str, Any], now: dt.datetime) -> list[dict[str, 
       "rolled": rolled,
     })
   return out
+
+
+def reset_grants(payload: dict[str, Any], now: dt.datetime) -> dict[str, Any] | None:
+  """Limit resets the account can still claim, and when the first one to lapse expires.
+
+  None when the payload carries no reset block (a fetch made without it), so
+  the panel can tell "unknown" from "none left".
+  """
+  block = payload.get("cedar_ember")
+  if not isinstance(block, dict):
+    return None
+  left = 0
+  ends = []
+  for grant in block.get("grants") or []:
+    if not isinstance(grant, dict) or grant.get("paused"):
+      continue
+    count = int(number(grant.get("resets_left")))
+    end = parse_time(grant.get("ends_at"))
+    if count <= 0 or (end and end <= now):
+      continue
+    left += count
+    if end:
+      ends.append(end)
+  return {"left": left, "endsAt": iso(min(ends)) if ends else ""}
 
 
 # --------------------------------------------------------------------- pace
@@ -587,14 +699,16 @@ def period_tokens(account: dict[str, Any], account_pace: dict[str, Any] | None, 
   cache = WORK_ROOT / account["id"] / "periods.json"
   cached = read_json(cache)
   fresh = (isinstance(cached, dict) and isinstance(cached.get("periods"), dict)
+           and cached.get("version") == PERIODS_VERSION
            and cached.get("month") == month_key
            and abs(int(number(cached.get("windowStartMs"))) - window_start_ms) < 600_000)
   if fresh and (reuse or time.time() - cache.stat().st_mtime < 60):
     scanned = {"periods": cached["periods"], "monthDays": cached.get("monthDays") or {}}
   else:
     start = dt.datetime.fromtimestamp(window_start_ms / 1000, dt.timezone.utc) if window_start_ms else None
-    scanned = scan_periods(account["dir"] / "projects", start, now)
-    write_atomic(cache, json.dumps({"windowStartMs": window_start_ms, "month": month_key, **scanned}) + "\n")
+    scanned = scan_periods(owned_projects(account), start, now)
+    write_atomic(cache, json.dumps({"version": PERIODS_VERSION, "windowStartMs": window_start_ms,
+                                    "month": month_key, **scanned}) + "\n")
 
   by_period = {name: {str(k): int(number(v)) for k, v in (scanned["periods"].get(name) or {}).items()}
                for name in ("window", "previousWindow", "month")}
@@ -630,9 +744,11 @@ def build_account(account: dict[str, Any], sessions: dict[str, int], args: argpa
   payload = read_json(paths["cache"])
   fetched_at = None
   limits: list[dict[str, Any]] = []
+  grants = None
   if isinstance(payload, dict):
     fetched_at = dt.datetime.fromtimestamp(paths["cache"].stat().st_mtime, dt.timezone.utc)
     limits = payload_limits(payload, now)
+    grants = reset_grants(payload, now)
 
   stats = collect_stats(account, args.force, reuse=args.limits_only)
   weekly = next((limit for limit in limits if limit["kind"] == "weekly_all"), None)
@@ -660,6 +776,7 @@ def build_account(account: dict[str, Any], sessions: dict[str, int], args: argpa
     "limitsFetchedAtMs": ms(fetched_at),
     "weekly": weekly,
     "session": session_info,
+    "resetGrants": grants,
     "pace": account_pace,
     "recentDays": stats.get("recentDays") or [],
     "modelUsage": stats.get("modelUsage") or {},
@@ -786,14 +903,26 @@ def main() -> int:
 
   flags = (["--force"] if args.force else []) + (["--limits-only"] if args.limits_only else [])
   wants_claude = "claude" not in args.excluded and (not args.agents or "claude" in args.agents)
-  others = [agent for agent in args.agents if agent != "claude"]
+  wants_agy = not args.print and "agy" not in args.excluded and (not args.agents or "agy" in args.agents)
+  others = [agent for agent in args.agents if agent not in ("claude", "agy")]
 
   stock = None
   if not args.print and (not args.agents or others):
-    command = [STOCK_UPDATE, *flags, "--except", "claude"]
+    command = [STOCK_UPDATE, *flags, "--except", "claude", "--except", "agy"]
     for agent in args.excluded:
       command += ["--except", agent]
     stock = subprocess.Popen(command + others, env=dict(os.environ, XDG_STATE_HOME=str(STATE_ROOT)))
+
+  agy_proc = None
+  if wants_agy and LOCAL_AGY.is_file():
+    agy_env = dict(os.environ, XDG_CACHE_HOME=str(WORK_ROOT / "agy"))
+    agy_proc = subprocess.Popen(
+      [sys.executable, str(LOCAL_AGY), *flags],
+      env=agy_env,
+      stdout=subprocess.PIPE,
+      stderr=subprocess.PIPE,
+      text=True,
+    )
 
   status = 0
   if wants_claude:
@@ -806,6 +935,21 @@ def main() -> int:
         write_atomic(USAGE_DIR / "claude.json", text)
     except Exception as exc:  # one bad account must not take the other agents down
       print(f"agents-usage-update: claude record failed: {exc!r}", file=sys.stderr)
+      status = 1
+
+  if agy_proc is not None:
+    agy_out, agy_err = agy_proc.communicate()
+    if agy_err.strip():
+      print(agy_err.strip(), file=sys.stderr)
+    if agy_proc.returncode == 0 and agy_out.strip():
+      try:
+        json.loads(agy_out)
+        write_atomic(USAGE_DIR / "agy.json", agy_out)
+      except ValueError as exc:
+        print(f"agents-usage-update: agy record malformed: {exc!r}", file=sys.stderr)
+        status = 1
+    else:
+      print("agents-usage-update: agy collector failed", file=sys.stderr)
       status = 1
 
   if stock is not None and stock.wait() != 0:

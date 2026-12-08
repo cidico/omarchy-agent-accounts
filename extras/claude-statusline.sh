@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Claude Code status line: account | folder+git | model (effort) | context | 5h | 7d | Fable 7d | prompt cache | cost | activity
-# Icons come from the terminal's Nerd Font (JetBrainsMono Nerd Font); the session name stays where /rename shows it
+# Icons come from the terminal's Nerd Font (JetBrainsMono Nerd Font); the session's name (the one other sessions see) follows the account
 input=$(cat)
 j() { jq -r "$1 // empty" <<<"$input" 2>/dev/null; }
 # Account of the running session: a second account runs with CLAUDE_CONFIG_DIR=~/.claude-<name>, the default uses ~/.claude
@@ -35,8 +35,10 @@ fetch_usage() {
   local tok code at bo tmp="$usage_cache.tmp.$$"; tok=$(jq -r '.claudeAiOauth.accessToken // empty' "$cfg/.credentials.json" 2>/dev/null)
   [ -z "$tok" ] && return
   mkdir -p ~/.cache
-  code=$(curl -s -m 3 -o "$tmp" -w '%{http_code}' https://api.anthropic.com/api/oauth/usage -H "Authorization: Bearer $tok" \
-    -H "anthropic-beta: oauth-2025-04-20" -H "User-Agent: claude-code")
+  # cedar_ember=1 adds the limit resets left; the endpoint fills it only for Claude Code's own User-Agent
+  local ver ua=claude-code; ver=$(j .version); [ -n "$ver" ] && ua="claude-cli/$ver (external, cli)"
+  code=$(curl -s -m 3 -o "$tmp" -w '%{http_code}' 'https://api.anthropic.com/api/oauth/usage?cedar_ember=1' -H "Authorization: Bearer $tok" \
+    -H "anthropic-beta: oauth-2025-04-20" -H "User-Agent: $ua")
   if [ "$code" = 200 ] && jq -e '.limits' "$tmp" >/dev/null 2>&1; then
     mv "$tmp" "$usage_cache" && log_usage
     rm -f "$usage_attempt"
@@ -96,6 +98,14 @@ join() { local out="" s; for s in "$@"; do [ -n "$s" ] && out+="${out:+$SEP}$s";
 # account: a colored tag, teal for the default ~/.claude and gold for any other
 [ "$acct" = claude ] && AC=$'\e[1;38;5;232;48;5;109m' || AC=$'\e[1;38;5;232;48;5;179m'
 acct_seg="$AC $label $R"
+# Session name, the one other sessions use to message this one: Claude Code keeps it per process in
+# $cfg/sessions/<pid>.json next to the session id; /rename changes it there too
+sid=$(j '.session_id')
+if [ -n "$sid" ]; then
+  sfile=$(grep -l -F "\"$sid\"" "$cfg"/sessions/*.json 2>/dev/null | head -n1)
+  sname=$([ -n "$sfile" ] && jq -r '.name // empty' "$sfile" 2>/dev/null)
+  [ -n "$sname" ] && acct_seg+=" "$'\e[1;38;5;255;48;5;61m'" $sname $R"
+fi
 
 # folder + git: repository blue, worktree amber, branch lavender, pending changes orange
 g() { git -C "$cwd" --no-optional-locks "$@" 2>/dev/null; }
@@ -152,7 +162,7 @@ fi
 cost_seg=""; [ -n "$cost" ] && cost_seg=$(printf '%s$%.2f%s' "$MNY" "$cost" "$R")
 
 # Activity: what the session is doing now, written by claude-activity.sh from the hooks, and for how long
-act_seg=""; sid=$(j '.session_id'); adir=${XDG_RUNTIME_DIR:-/tmp}/claude-activity
+act_seg=""; adir=${XDG_RUNTIME_DIR:-/tmp}/claude-activity
 if [ -n "$sid" ] && [ -f "$adir/$sid.state" ]; then
   IFS=$'\x1f' read -r at kind text < "$adir/$sid.state"
   # An interrupted turn fires no hook: the transcript's last message is then the interruption itself

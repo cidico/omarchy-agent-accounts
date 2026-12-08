@@ -4,7 +4,9 @@ An [Omarchy](https://omarchy.org) bar widget for people who run more than one
 Claude Code account. It answers one question first: **which account should I
 spend right now?**, then shows why.
 
-![Agent Accounts panel](preview.png)
+| Overview | Claude | Antigravity |
+|---|---|---|
+| ![Overview tab](docs/overview.png) | ![Claude tab](docs/claude.png) | ![Antigravity tab](docs/antigravity.png) |
 
 Omarchy's built-in Agents widget reads a single Claude login and shows
 calendar-day charts. Once you have two subscriptions (say, personal and work),
@@ -14,14 +16,27 @@ its leftover allowance is not wasted.
 
 ## What it shows
 
+### Overview
+
+When more than one agent is enabled, the panel opens on an **Overview** tab:
+one card per Claude account and one for Antigravity (week left, the model or
+session limit, the reset, pace or budget, today's and this window's tokens),
+compact chips for the other providers (Copilot, OpenRouter…), a single
+**Tokens by day** chart with every agent on it, and **Tokens by model** across
+all agents for today or the month (`p` switches). Click a card to open that
+agent's tab.
+
+### Claude
+
 - **Now**: the recommended account and one line on why ("98% left and it resets
   first, Wed 02:00. Work runs until Fri 15:59"). An account at 90% or more on any
   limit is never recommended; among the rest, the one whose weekly window resets
   first wins, then the one with more left.
 - **One tile per account**:
   - a ring with the share of the week left, plus a dot where linear pace would put you;
-  - the 5-hour session bar, with a tick for its own pace;
+  - the 5-hour session bar, with a tick for its own pace, and when it resets;
   - when the week resets and how long until then;
+  - the limit resets the account can still claim, and when the first one expires;
   - for the recommended account, how much you can spend per day; for the others,
     where current pace lands at the reset;
   - tokens spent since the window opened;
@@ -39,7 +54,26 @@ its leftover allowance is not wasted.
   log took before its reset). Model-scoped weekly limits ride along as chips
   (e.g. `Fable weekly: P 3% · W 21%`).
 
-Codex and Fireworks keep the stock Omarchy view under their own tabs.
+### Antigravity
+
+Google Antigravity gets the same dashboard as Claude (`bin/agents-usage-agy`):
+
+- the Gemini **7-day weekly** and **5-hour session** quotas, with pace, budget
+  per day and open sessions;
+- the shared **3P Claude/GPT allowance** and today's/window's/month's activity;
+- pace chart (7d or 5h), tokens by day for the month, and tokens by model for
+  the 5h window, week, today or month.
+
+It finds the login from the `agy` CLI (keyring or file), omp, pi, opencode and
+T3 Code's Antigravity ACP provider, picking the freshest token, and reads the
+quota from `v1internal:retrieveUserQuotaSummary` (falling back to
+`retrieveUserQuota`), the same numbers as `agy usage`. Local stats merge
+`~/.gemini/antigravity-cli` and every T3 Code `antigravity-acp` data dir.
+
+### Other providers
+
+Codex, Copilot, OpenRouter, Fireworks and the rest keep the stock Omarchy view
+under their own tabs.
 
 ## Install
 
@@ -80,6 +114,10 @@ To rename or reorder them, set `accounts` on the widget's entry in
 }
 ```
 
+Config dirs that share one `projects/` (a symlink, so sessions can be resumed
+from either account) are split by session: each account counts only the
+transcripts whose session id is in its own `session-env/`.
+
 The first account also owns pi/omp/opencode sessions that ran on an Anthropic
 provider, so they are not counted twice.
 
@@ -103,7 +141,10 @@ provider, so they are not counted twice.
 - **Limits**: Anthropic's OAuth usage endpoint
   (`https://api.anthropic.com/api/oauth/usage`, the same one Omarchy's collector
   uses), queried at most once every 30 minutes per account. A failure backs off
-  (60 s, doubling on HTTP 429, up to 10 minutes).
+  (60 s, doubling on HTTP 429, up to 10 minutes). The request asks for the limit
+  resets left (`?cedar_ember=1`) and carries Claude Code's own User-Agent with the
+  installed version (`claude --version`), since the endpoint answers that block
+  only for Claude Code.
 - **Shared cache**: limits are cached in `~/.cache/claude-statusline-usage-<dir>.json`
   and logged to `~/.local/state/claude-usage-<dir>.tsv`. A Claude Code status line
   can share that cache and lock (see `extras/claude-statusline.sh`), so the bar
@@ -124,7 +165,9 @@ user's permissions. Specifically, it:
 - reads `/proc/<pid>/comm` and `/proc/<pid>/environ` of your own processes, to
   count open `claude` sessions per account. It uses only `CLAUDECODE` and
   `CLAUDE_CONFIG_DIR` from the environment.
-- sends nothing anywhere except the usage request.
+- for Antigravity, reads the Google OAuth token from the `agy` keyring/file or
+  the other clients listed above, only to query the quota endpoint.
+- sends nothing anywhere except those usage requests.
 
 ## Optional: status line
 

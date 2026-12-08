@@ -1,0 +1,1182 @@
+#!/usr/bin/python3
+"""Collect Google Antigravity usage across both `agy` CLI and T3 Code ACP.
+
+Extends Omarchy's stock `omarchy-agent-usage-agy` collector so that:
+- OAuth sign-ins from T3 Code's Antigravity ACP provider
+  (`~/.t3/userdata/providers/antigravity/*/antigravity-acp/antigravity-oauth-token`)
+  are discovered alongside `agy` keyring/file, omp, pi, and opencode logins,
+  picking whichever access token is freshest.
+- Quota limits are queried from `v1internal:retrieveUserQuotaSummary` using a
+  detected Antigravity CLI `User-Agent` (`antigravity/cli/<version> (...)`),
+  which returns the real Gemini 7-day weekly and 5-hour session quotas as well
+  as 3P Claude/GPT allowances (matching `agy usage`). If a plan omits a Gemini
+  group there, it falls back to `v1internal:retrieveUserQuota` for the actual
+  Gemini 5-hour quota instead of mistaking the 3P group for Gemini.
+- Local token, prompt, and session stats aggregate both `~/.gemini/antigravity-cli`
+  and every T3 Code `antigravity-acp` data directory (counting `USER_INPUT`
+  steps when a root has no `history.jsonl`, and deduplicating conversations).
+- Emits rich dashboard metrics (session/weekly pace with TSV history log,
+  full-month daily tokens, per-period model breakdowns, 3P allowance, and
+  running sessions) so the panel renders Antigravity at parity with Claude.
+"""
+
+import argparse
+import datetime as dt
+import json
+import math
+import os
+import platform
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+OMARCHY_PATH = os.environ.get("OMARCHY_PATH") or "/usr/share/omarchy"
+sys.path.insert(0, os.path.join(OMARCHY_PATH, "shell", "plugins", "agents"))
+from collectors import (  # noqa: E402
+  HttpError,
+  LimitsCache,
+  Stats,
+  base_record,
+  cached_scan,
+  canonical_roots,
+  emit,
+  jwt_claims,
+  now_ms,
+  number,
+  open_json,
+  opencode_db,
+  pi_session_roots,
+  read_json,
+  scan_max_age,
+  scan_opencode,
+  scan_pi_sessions,
+)
+
+AGENT_ID = "agy"
+AGENT_NAME = "Antigravity"
+AUTH_HELP = "Run `agy` or open Antigravity in T3 Code to sign in."
+SOURCE_NAMES = {
+  "agy": "`agy`",
+  "t3": "T3 Code",
+  "omp": "omp",
+  "pi": "pi",
+  "opencode": "opencode",
+}
+DEFAULT_CLOUD_CODE_URL = "https://daily-cloudcode-pa.googleapis.com"
+DEFAULT_AICODE_URL = "https://aicode.googleapis.com"
+DEFAULT_CLI_VERSION = "1.5.23"
+QUOTA_SOURCE_PRIMARY = "cloudcode-cli"
+SEMVER_RE = re.compile(r"\b(\d+\.\d+\.\d+)\b")
+HISTORY_PATH = Path.home() / ".local" / "state" / "agy-usage.tsv"
+SESSION_SEC = 5 * 3600
+WEEK_SEC = 7 * 24 * 3600
+_CLI_USER_AGENT = None
+
+
+def cli_root():
+  return Path(os.environ.get("AGY_DIR") or (Path.home() / ".gemini" / "antigravity-cli"))
+
+
+def t3_roots():
+  base = Path(os.environ.get("T3_USERDATA_DIR") or (Path.home() / ".t3" / "userdata"))
+  providers = base / "providers" / "antigravity"
+  if not providers.is_dir():
+    return []
+  return sorted(p for p in providers.glob("*/antigravity-acp") if p.is_dir())
+
+
+def agy_roots():
+  roots = []
+  seen = set()
+  for path in [cli_root(), *t3_roots()]:
+    try:
+      resolved = path.resolve()
+    except OSError:
+      resolved = path
+    if resolved in seen:
+      continue
+    seen.add(resolved)
+    roots.append(path)
+  return roots
+
+
+def open_sessions():
+  """Count live `agy` and T3 `antigravity-acp` processes."""
+  count = 0
+  for proc in Path("/proc").iterdir():
+    if not proc.name.isdigit():
+      continue
+    try:
+      comm = (proc / "comm").read_text().strip()
+      if comm in ("agy", "antigravity"):
+        count += 1
+    except OSError:
+      continue
+  return count
+
+
+def parse_time(value):
+  if value is None or value == "" or isinstance(value, bool):
+    return None
+  try:
+    if isinstance(value, (int, float)) or str(value).isdigit():
+      stamp = float(value)
+      if not stamp > 0:
+        return None
+      parsed = datetime.fromtimestamp(stamp / 1000 if stamp > 1e12 else stamp, timezone.utc)
+    else:
+      parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+      if not parsed.tzinfo:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+  except (ValueError, OverflowError, OSError):
+    return None
+  return None if parsed.year < 2000 else parsed
+
+
+def local_day(value):
+  parsed = parse_time(value)
+  if parsed is None:
+    return ""
+  try:
+    day = parsed.astimezone().date()
+  except (ValueError, OverflowError, OSError):
+    return ""
+  return day.isoformat() if 2000 <= day.year <= 2100 else ""
+
+
+def email_of(id_token):
+  return str(jwt_claims(id_token).get("email") or "")
+
+
+def parse_agy_token(source, data):
+  if not isinstance(data, dict):
+    return None
+  token = data.get("token") if isinstance(data.get("token"), dict) else {}
+  access = str(token.get("access_token") or data.get("access_token") or "")
+  if not access:
+    return None
+  expires = parse_time(token.get("expiry") or data.get("expiry"))
+  email = str(data.get("id_token_email") or email_of(data.get("id_token")) or "")
+  return {
+    "source": source,
+    "accessToken": access,
+    "expiresAt": expires.timestamp() if expires else 0,
+    "refresh": str(token.get("refresh_token") or data.get("refresh_token") or ""),
+    "authMethod": str(data.get("auth_method") or "consumer"),
+    "email": email,
+  }
+
+
+def agy_cli_logins():
+  entries = []
+  try:
+    raw = subprocess.check_output(
+      ["secret-tool", "lookup", "service", "gemini", "username", "antigravity"],
+      text=True, stderr=subprocess.DEVNULL, timeout=3,
+    )
+    data = json.loads(raw) if raw.strip() else None
+  except Exception:
+    data = None
+  entry = parse_agy_token("agy", data)
+  if entry:
+    entries.append(entry)
+  file_entry = parse_agy_token("agy", read_json(cli_root() / "antigravity-oauth-token") or None)
+  if file_entry:
+    entries.append(file_entry)
+  return entries
+
+
+def t3_logins():
+  entries = []
+  for root in t3_roots():
+    entry = parse_agy_token("t3", read_json(root / "antigravity-oauth-token") or None)
+    if entry:
+      entries.append(entry)
+  return entries
+
+
+def harness_login(source, data):
+  if not isinstance(data, dict) or data.get("type", "oauth") != "oauth" or not isinstance(data.get("access"), str) or not data["access"]:
+    return None
+  expires = parse_time(data.get("expires"))
+  return {
+    "source": source,
+    "accessToken": data["access"],
+    "expiresAt": expires.timestamp() if expires else 0,
+    "refresh": str(data.get("refresh") or ""),
+    "authMethod": "consumer",
+    "email": str(data.get("email") or ""),
+  }
+
+
+def omp_logins():
+  database = Path.home() / ".omp" / "agent" / "agent.db"
+  if not database.is_file():
+    return []
+  try:
+    conn = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
+    try:
+      rows = conn.execute(
+        "SELECT data FROM auth_credentials WHERE provider = 'google-antigravity' "
+        "AND credential_type = 'oauth' AND disabled_cause IS NULL"
+      ).fetchall()
+    finally:
+      conn.close()
+  except sqlite3.Error:
+    return []
+  logins_list = []
+  for (data,) in rows:
+    try:
+      entry = harness_login("omp", json.loads(data))
+    except (TypeError, ValueError):
+      continue
+    if entry:
+      logins_list.append(entry)
+  return logins_list
+
+
+def pi_agent_dir():
+  return Path(os.environ.get("PI_CODING_AGENT_DIR") or (Path.home() / ".pi" / "agent"))
+
+
+def pi_logins():
+  auth = read_json(pi_agent_dir() / "auth.json")
+  entry = harness_login("pi", auth.get("google-antigravity")) if isinstance(auth, dict) else None
+  return [entry] if entry else []
+
+
+def opencode_logins():
+  config_home = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+  if not (config_home / "opencode" / "antigravity-accounts.json").is_file():
+    return []
+  data_home = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+  auth = read_json(data_home / "opencode" / "auth.json")
+  entry = harness_login("opencode", auth.get("google")) if isinstance(auth, dict) else None
+  return [entry] if entry else []
+
+
+def logins():
+  return t3_logins() + agy_cli_logins() + omp_logins() + pi_logins() + opencode_logins()
+
+
+def limits_cache(entry):
+  identity = entry.get("email") or entry.get("refresh") or entry.get("accessToken")
+  return LimitsCache(AGENT_ID, identity) if identity else None
+
+
+def token_fresh(entry, now):
+  return bool(entry["accessToken"]) and (not entry["expiresAt"] or entry["expiresAt"] > now)
+
+
+def normalize_tier_label(name, tier_id=""):
+  for word in ("ultra", "pro", "free"):
+    if word in tier_id.lower() or word in name.lower():
+      return word.capitalize()
+  if name.lower().startswith("google ai "):
+    return name[10:].strip()
+  return name or tier_id.replace("-tier", "").capitalize()
+
+
+def extract_tier(data):
+  for key in ("paidTier", "currentTier"):
+    tier = data.get(key) if isinstance(data, dict) else None
+    if isinstance(tier, dict):
+      name = str(tier.get("name") or "").strip()
+      tier_id = str(tier.get("id") or "").strip()
+      if name or tier_id:
+        return normalize_tier_label(name, tier_id)
+  return ""
+
+
+def used(bucket):
+  if bucket.get("disabled") is True:
+    return None
+  remaining = bucket.get("remainingFraction", bucket.get("remaining_fraction"))
+  amount = bucket.get("remainingAmount", bucket.get("remaining_amount"))
+  if remaining is None and amount is not None:
+    return 1.0 if amount in (0, "0") and not isinstance(amount, bool) else None
+  if remaining is None and reset_of(bucket):
+    return 1.0
+  if remaining is None or isinstance(remaining, bool):
+    return None
+  try:
+    remaining = float(remaining)
+  except (TypeError, ValueError):
+    return None
+  if not math.isfinite(remaining):
+    return None
+  return round(max(0.0, min(1.0, 1.0 - remaining)), 4)
+
+
+def reset_of(bucket):
+  parsed = parse_time(bucket.get("resetTime") or bucket.get("reset_time"))
+  return parsed.isoformat() if parsed else ""
+
+
+def project_body(data):
+  project = data.get("cloudaicompanionProject") if isinstance(data, dict) else None
+  project = project.get("id") if isinstance(project, dict) else project
+  return {"project": project.strip()} if isinstance(project, str) and project.strip() else {}
+
+
+def listed(data, key):
+  return data.get(key) is None or isinstance(data[key], list)
+
+
+def extract_gemini_bucket_from_quota(quota_data):
+  """Pick the binding Gemini 5-hour bucket from `v1internal:retrieveUserQuota`."""
+  if not isinstance(quota_data, dict) or not isinstance(quota_data.get("buckets"), list):
+    return None
+  best = None
+  best_key = None
+  for bucket in quota_data["buckets"]:
+    if not isinstance(bucket, dict):
+      continue
+    model_id = str(bucket.get("modelId") or bucket.get("model_id") or "").lower()
+    if not model_id.startswith("gemini-"):
+      continue
+    pct = used(bucket)
+    if pct is None:
+      continue
+    reset = reset_of(bucket)
+    key = (pct, 1 if reset else 0, -(parse_time(reset).timestamp()) if reset else 0)
+    if best_key is None or key > best_key:
+      best = {"label": "Session (5-hour)", "title": "Session", "percent": pct, "resetsAt": reset}
+      best_key = key
+  return best
+
+
+def extract_limits(summary_data, quota_data=None):
+  if not isinstance(summary_data, dict) or "error" in summary_data or not listed(summary_data, "groups") or not listed(summary_data, "buckets"):
+    return None, []
+  groups = [g for g in summary_data.get("groups") or [] if isinstance(g, dict)]
+  if not groups and summary_data.get("buckets"):
+    groups = [{"displayName": "Gemini", "buckets": summary_data["buckets"]}]
+
+  gemini = next((g for g in groups if "gemini" in str(g.get("displayName") or "").lower()), None)
+  if gemini is not None and not listed(gemini, "buckets"):
+    return None, []
+
+  limits = []
+  if gemini is not None:
+    session = weekly = None
+    for bucket in gemini.get("buckets") or []:
+      if not isinstance(bucket, dict) or used(bucket) is None:
+        continue
+      window = str(bucket.get("refreshWindowLabel") or bucket.get("window") or "").lower()
+      bucket_id = str(bucket.get("bucketId") or "").lower()
+      name = str(bucket.get("displayName") or "").lower()
+      if window == "5h" or "5h" in bucket_id or "five" in name:
+        session = bucket
+      elif window == "weekly" or "weekly" in bucket_id or "week" in name:
+        weekly = bucket
+    if session:
+      limits.append({"label": "Session (5-hour)", "title": "Session", "percent": used(session), "resetsAt": reset_of(session)})
+    if weekly:
+      limits.append({"label": "Weekly (7-day)", "title": "Weekly", "percent": used(weekly), "resetsAt": reset_of(weekly)})
+  else:
+    gemini_session = extract_gemini_bucket_from_quota(quota_data)
+    if gemini_session:
+      limits.append(gemini_session)
+
+  other_touched = []
+  other_all = []
+  for group in groups:
+    if group is gemini:
+      continue
+    group_name = str(group.get("displayName") or "").strip()
+    short = "Claude/GPT" if "claude" in group_name.lower() else (group_name or "3P")
+    buckets = group.get("buckets")
+    for bucket in buckets if isinstance(buckets, list) else []:
+      if not isinstance(bucket, dict) or used(bucket) is None:
+        continue
+      pct = used(bucket)
+      win_label = str(bucket.get("refreshWindowLabel") or bucket.get("window") or "").lower()
+      is_weekly = "week" in win_label or "week" in str(bucket.get("bucketId") or "").lower()
+      kind = "weekly" if is_weekly else "session"
+      title = f"{short} {'Weekly' if is_weekly else 'Session'}"
+      item = {
+        "group": short,
+        "kind": kind,
+        "label": title,
+        "title": title,
+        "percent": pct,
+        "resetsAt": reset_of(bucket),
+      }
+      other_all.append(item)
+      if pct > 0:
+        other_touched.append({"label": title, "title": title, "percent": pct, "resetsAt": reset_of(bucket)})
+
+  if limits:
+    limits.extend(other_touched)
+  else:
+    limits.extend({"label": x["label"], "title": x["title"], "percent": x["percent"], "resetsAt": x["resetsAt"]} for x in other_all)
+  # Sort 3P limits with 5h session before weekly for display consistency.
+  other_all.sort(key=lambda x: (x["group"], 0 if x["kind"] == "session" else 1))
+  return limits, other_all
+
+
+def _parse_semver(text):
+  match = SEMVER_RE.search(str(text or ""))
+  if not match:
+    return None
+  ver = match.group(1)
+  return tuple(int(part) for part in ver.split(".")), ver
+
+
+def _probe_binary_version(path):
+  try:
+    resolved = Path(path).resolve()
+  except OSError:
+    return None
+  fast = _parse_semver(resolved.parent.name)
+  if fast:
+    return fast
+  if not resolved.is_file():
+    return None
+  try:
+    out = subprocess.run(
+      [str(resolved), "--version"],
+      capture_output=True, text=True, timeout=3,
+    ).stdout
+  except (OSError, subprocess.SubprocessError):
+    return None
+  return _parse_semver(out)
+
+
+def cli_user_agent():
+  """Build the Antigravity CLI User-Agent expected by retrieveUserQuotaSummary."""
+  global _CLI_USER_AGENT
+  if _CLI_USER_AGENT:
+    return _CLI_USER_AGENT
+  override = os.environ.get("AGY_USER_AGENT", "").strip()
+  if override:
+    _CLI_USER_AGENT = override
+    return _CLI_USER_AGENT
+
+  mise_latest = Path.home() / ".local" / "share" / "mise" / "installs" / "antigravity-cli" / "latest" / "agy"
+  candidates = []
+  if mise_latest.is_file():
+    candidates.append(mise_latest)
+  which_agy = shutil.which("agy")
+  if which_agy and not (mise_latest.is_file() and "/mise/shims/" in which_agy):
+    candidates.append(Path(which_agy))
+  env_exe = os.environ.get("ANTIGRAVITY_AGENTAPI_EXE")
+  if env_exe:
+    candidates.append(Path(env_exe))
+  t3_tools = Path(os.environ.get("T3CODE_HOME") or (Path.home() / ".t3")) / "tools" / "antigravity-acp"
+  if t3_tools.is_dir():
+    try:
+      exes = sorted(
+        (p for p in t3_tools.glob("*/versions/*/antigravity") if p.is_file()),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+      )
+      candidates.extend(exes[:2])
+    except OSError:
+      pass
+
+  seen = set()
+  best = None
+  for candidate in candidates:
+    try:
+      resolved = candidate.resolve()
+    except OSError:
+      continue
+    if resolved in seen or not resolved.is_file():
+      continue
+    seen.add(resolved)
+    parsed = _probe_binary_version(resolved)
+    if parsed and (best is None or parsed[0] > best[0]):
+      best = parsed
+
+  version = best[1] if best else DEFAULT_CLI_VERSION
+  os_type = "darwin" if sys.platform == "darwin" else ("windows" if sys.platform.startswith("win") else "linux")
+  machine = platform.machine().lower()
+  arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(machine, machine or "amd64")
+  _CLI_USER_AGENT = f"antigravity/cli/{version} (os_type={os_type}; arch={arch})"
+  return _CLI_USER_AGENT
+
+
+def post(endpoint, token, body=None):
+  base = (os.environ.get("CLOUD_CODE_URL") or DEFAULT_CLOUD_CODE_URL).rstrip("/")
+  if not base.startswith("https://"):
+    base = DEFAULT_CLOUD_CODE_URL
+  request = urllib.request.Request(
+    f"{base}/v1internal:{endpoint}", data=json.dumps(body or {}).encode(),
+    headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json", "User-Agent": cli_user_agent()},
+  )
+  return open_json(request, timeout=8)
+
+
+def fetch_aicode_quota(token):
+  """Fallback quota summary from aicode.googleapis.com if cloudcode is unavailable."""
+  base = (os.environ.get("AICODE_URL") or DEFAULT_AICODE_URL).rstrip("/")
+  if not base.startswith("https://"):
+    base = DEFAULT_AICODE_URL
+  request = urllib.request.Request(
+    f"{base}/v1alpha:fetchQuotaStatus",
+    method="GET",
+    headers={"Authorization": f"Bearer {token}", "User-Agent": cli_user_agent()},
+  )
+  return open_json(request, timeout=8)
+
+
+def lapsed_help(entry, kept):
+  name = SOURCE_NAMES.get(entry["source"], entry["source"])
+  shown = " — showing the last known limits." if kept else "."
+  if entry["refresh"]:
+    return f"The Antigravity access token {name} keeps has lapsed{shown} Start {name} to refresh it; signing in again is not needed."
+  return f"The Antigravity sign-in {name} keeps expired{shown} Start {name} to sign in again."
+
+
+def refused_help(entry):
+  name = SOURCE_NAMES.get(entry["source"], entry["source"])
+  return f"Google refused the Antigravity sign-in {name} keeps. Start {name} to sign in again."
+
+
+# --------------------------------------------------------------- pace history
+
+
+def is_idle_window(percent, resets, span_sec, ref_time):
+  """A bucket at 0% whose resetTime tracks ref_time + span has not started yet."""
+  if not resets or percent > 0:
+    return False
+  return (resets - ref_time).total_seconds() >= span_sec - 120
+
+
+def log_agy_usage(limits):
+  session = next((l for l in limits if l.get("title") == "Session"), None)
+  weekly = next((l for l in limits if l.get("title") == "Weekly"), None)
+  if not session and not weekly:
+    return
+  now_utc = datetime.now(timezone.utc)
+  s_reset = ""
+  if session:
+    sr = parse_time(session.get("resetsAt"))
+    if sr and not is_idle_window(float(session.get("percent") or 0.0), sr, SESSION_SEC, now_utc):
+      s_reset = str(session.get("resetsAt") or "")[:16]
+  w_reset = ""
+  if weekly:
+    wr = parse_time(weekly.get("resetsAt"))
+    if wr and not is_idle_window(float(weekly.get("percent") or 0.0), wr, WEEK_SEC, now_utc):
+      w_reset = str(weekly.get("resetsAt") or "")[:16]
+  row = "\t".join([
+    f"{session['percent']:.4f}" if session else "",
+    s_reset,
+    f"{weekly['percent']:.4f}" if weekly else "",
+    w_reset,
+  ])
+  HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+  last = ""
+  if HISTORY_PATH.exists():
+    try:
+      with HISTORY_PATH.open("r", encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+          last = line.rstrip("\n")
+    except OSError:
+      return
+  else:
+    try:
+      HISTORY_PATH.write_text("time\tsession_pct\tsession_resets_at\tweekly_pct\tweekly_resets_at\n", encoding="utf-8")
+    except OSError:
+      return
+  if last.split("\t", 1)[-1] != row:
+    stamp = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+    try:
+      with HISTORY_PATH.open("a", encoding="utf-8") as handle:
+        handle.write(f"{stamp}\t{row}\n")
+    except OSError:
+      pass
+
+
+def history_points(window_kind):
+  points = []
+  pct_col, reset_col = (1, 2) if window_kind == "session" else (3, 4)
+  span_sec = SESSION_SEC if window_kind == "session" else WEEK_SEC
+  try:
+    with HISTORY_PATH.open("r", encoding="utf-8", errors="replace") as handle:
+      next(handle, None)
+      for line in handle:
+        cols = line.rstrip("\n").split("\t")
+        if len(cols) <= reset_col or cols[pct_col] == "":
+          continue
+        when = parse_time(cols[0])
+        reset = parse_time(cols[reset_col] + "+00:00") if cols[reset_col] else None
+        try:
+          val = float(cols[pct_col])
+        except ValueError:
+          continue
+        if when and 0 <= val <= 1:
+          if reset and is_idle_window(val, reset, span_sec, when):
+            continue
+          points.append((when, val, reset))
+  except OSError:
+    pass
+  return points
+
+
+def compute_pace(window, window_kind, span_sec, fetched_at_ms, now):
+  if not window or not window.get("resetsAt"):
+    return None
+  resets = parse_time(window["resetsAt"])
+  if not resets:
+    return None
+  start = resets - dt.timedelta(seconds=span_sec)
+  span_h = span_sec / 3600.0
+  elapsed_h = min(span_h, max(0.0, (now - start).total_seconds() / 3600.0))
+  left_h = max(0.0, (resets - now).total_seconds() / 3600.0)
+  percent = float(window.get("percent") or 0.0)
+
+  points = [
+    (when, val)
+    for when, val, reset in history_points(window_kind)
+    if reset and abs((reset - resets).total_seconds()) <= 600 and when >= start
+  ]
+  fetched_at = datetime.fromtimestamp(fetched_at_ms / 1000.0, timezone.utc) if fetched_at_ms else now
+  end = min(now, fetched_at)
+  lookback = end - dt.timedelta(hours=1 if window_kind == "session" else 24)
+  rate = None
+  if points:
+    if lookback <= start:
+      anchor_t, anchor_v = start, 0.0
+    else:
+      before = [(when, val) for when, val in points if when <= lookback]
+      anchor_t, anchor_v = (lookback, before[-1][1]) if before else (start, 0.0)
+    hours = (end - anchor_t).total_seconds() / 3600.0
+    if hours > 0.08:
+      rate = max(0.0, (percent - anchor_v) / hours)
+  if rate is None:
+    hours = max(0.15, (end - start).total_seconds() / 3600.0)
+    rate = percent / hours if elapsed_h > 0 else 0.0
+
+  series = [[round((when - start).total_seconds() / span_sec, 4), round(val, 4)] for when, val in points]
+  if len(series) > 120:
+    step = (len(series) - 1) / 119
+    series = [series[round(i * step)] for i in range(120)]
+  out = {
+    "windowKind": window_kind,
+    "windowStartMs": round(start.timestamp() * 1000),
+    "resetsAtMs": round(resets.timestamp() * 1000),
+    "elapsedFraction": round(elapsed_h / span_h, 4),
+    "ratePerHour": round(rate, 6),
+    "projectedAtReset": round(min(1.0, percent + rate * left_h), 4),
+    "series": series,
+  }
+  if window_kind == "weekly":
+    out["dailyBudget"] = round((1.0 - percent) / (left_h / 24.0), 4) if left_h > 0 else 0.0
+  return out
+
+
+def collect_limits(entries, force):
+  result = {
+    "limits": [], "thirdPartyLimits": [], "tierLabel": "", "usageStatusText": "",
+    "authHelpText": "", "live": False, "fetchedAtMs": 0, "retryAdvised": False,
+    "email": "", "tokenSource": "",
+  }
+  now = time.time()
+  ordered = sorted(entries, key=lambda e: (not token_fresh(e, now), -e["expiresAt"]))
+  fresh = [e for e in ordered if token_fresh(e, now)]
+  lead = next(iter(fresh or [e for e in ordered if e["accessToken"]] or ordered), None)
+
+  def keep(entry):
+    cache = limits_cache(entry) if entry else None
+    if cache:
+      result.update(
+        limits=cache.limits,
+        thirdPartyLimits=cache.data.get("thirdPartyLimits") or [],
+        tierLabel=str(cache.data.get("tierLabel") or ""),
+        fetchedAtMs=cache.fetched_at,
+        email=str(entry.get("email") or ""),
+        tokenSource=SOURCE_NAMES.get(entry.get("source", ""), ""),
+      )
+    else:
+      result.update(limits=[], thirdPartyLimits=[], tierLabel="", fetchedAtMs=0)
+
+  def answered(entry, tier, limits, third_party, quota_source):
+    cache = limits_cache(entry)
+    fetched = cache.save(limits, tierLabel=tier, thirdPartyLimits=third_party, quotaSource=quota_source) if cache else now_ms()
+    log_agy_usage(limits)
+    result.update(
+      limits=limits,
+      thirdPartyLimits=third_party,
+      tierLabel=tier,
+      live=True,
+      fetchedAtMs=fetched,
+      email=str(entry.get("email") or ""),
+      tokenSource=SOURCE_NAMES.get(entry.get("source", ""), ""),
+    )
+    return result
+
+  keep(lead)
+  if not lead or not lead["accessToken"]:
+    result.update(usageStatusText="Waiting for auth", authHelpText=AUTH_HELP)
+    return result
+
+  if not force:
+    for entry in fresh:
+      cache = limits_cache(entry)
+      if (
+        cache
+        and cache.fresh(force, allow_empty=True)
+        and "thirdPartyLimits" in cache.data
+        and cache.data.get("quotaSource") in (QUOTA_SOURCE_PRIMARY, "cloudcode-quota")
+      ):
+        keep(entry)
+        result["live"] = True
+        return result
+
+  refused, failure = [], None
+  for entry in fresh:
+    try:
+      assist = post("loadCodeAssist", entry["accessToken"])
+      tier = extract_tier(assist)
+      body = project_body(assist)
+      summary = None
+      quota = None
+      quota_source = QUOTA_SOURCE_PRIMARY
+      try:
+        summary = post("retrieveUserQuotaSummary", entry["accessToken"], body)
+      except HttpError as err:
+        if err.status in (401, 403):
+          raise
+        try:
+          aicode = fetch_aicode_quota(entry["accessToken"])
+          if isinstance(aicode, dict) and isinstance(aicode.get("quotaSummary"), dict):
+            summary = aicode["quotaSummary"]
+            quota_source = "aicode-fallback"
+        except HttpError:
+          summary = None
+        if summary is None:
+          raise err
+      if quota_source == QUOTA_SOURCE_PRIMARY:
+        groups = [g for g in (summary.get("groups") or []) if isinstance(g, dict)] if isinstance(summary, dict) else []
+        has_gemini_group = any("gemini" in str(g.get("displayName") or "").lower() for g in groups)
+        if not has_gemini_group:
+          try:
+            quota = post("retrieveUserQuota", entry["accessToken"], body)
+            quota_source = "cloudcode-quota"
+          except HttpError:
+            quota = None
+      limits, third_party = extract_limits(summary, quota)
+      if limits is None:
+        raise HttpError()
+    except HttpError as error:
+      if error.status in (401, 403):
+        refused.append(entry)
+        continue
+      if error.status:
+        failure = entry, f"Google's quota service answered with status {error.status}.", False
+      elif error.transport:
+        failure = entry, "Couldn't reach Google's quota service. Retrying shortly.", True
+      else:
+        failure = entry, "Google's quota service sent an answer that couldn't be read.", False
+      break
+    return answered(entry, tier, limits, third_party, quota_source)
+
+  if failure:
+    entry, help_text, transport = failure
+    keep(entry)
+    result.update(authHelpText=help_text, retryAdvised=transport)
+    if not result["limits"]:
+      result["usageStatusText"] = "Antigravity limits unavailable"
+    return result
+
+  if refused:
+    keep(refused[0])
+    result.update(usageStatusText="Sign-in expired", authHelpText=refused_help(refused[0]))
+    return result
+
+  result.update(usageStatusText="Limits paused" if lead["refresh"] else "Sign-in expired", authHelpText=lapsed_help(lead, result["limits"]))
+  return result
+
+
+# --------------------------------------------------------------- local stats
+
+
+def step_tokens(step):
+  usage = step.get("usage")
+  for source in ([usage] if isinstance(usage, dict) else []) + [step]:
+    if "prompt_token_count" in source or "candidates_token_count" in source:
+      prompt = number(source.get("prompt_token_count"))
+      cached = min(prompt, number(source.get("cached_content_token_count")))
+      output = number(source.get("candidates_token_count")) + number(source.get("thoughts_token_count"))
+      return prompt - cached, output, cached, 0
+    if any(key in source for key in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")):
+      return (number(source.get("input_tokens")), number(source.get("output_tokens")),
+              number(source.get("cache_read_tokens")), number(source.get("cache_write_tokens")))
+  return None
+
+
+MODEL_SELECTION = re.compile(r"Model Selection` (?:from .+? )?to (.+?)\.(?:\s|$|<)")
+
+
+def model_key(name):
+  key = re.sub(r"[\s_]+", "-", re.sub(r"[()]", " ", name).strip().lower())
+  return re.sub(r"-+", "-", key).strip("-")
+
+
+def step_model(step):
+  for field in ("model", "model_name", "model_id"):
+    value = step.get(field)
+    if isinstance(value, str) and model_key(value):
+      return model_key(value)
+  return ""
+
+
+def selected_model(step):
+  content = step.get("content")
+  if not isinstance(content, str) or "Model Selection" not in content:
+    return ""
+  match = MODEL_SELECTION.search(content)
+  return model_key(match.group(1)) if match else ""
+
+
+def history_entries(root, problems):
+  try:
+    lines = (root / "history.jsonl").read_text(encoding="utf-8", errors="ignore").splitlines()
+  except FileNotFoundError:
+    return
+  except OSError:
+    problems.append("history")
+    return
+  for line in lines:
+    try:
+      entry = json.loads(line)
+    except ValueError:
+      continue
+    if isinstance(entry, dict):
+      yield entry
+
+
+def conversation_summaries(root, problems):
+  summaries = root / "conversation_summaries.db"
+  if not summaries.is_file():
+    return []
+  try:
+    conn = sqlite3.connect(summaries.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
+    try:
+      columns = {row[1] for row in conn.execute("PRAGMA table_info(conversation_summaries)")}
+      parent = "parent_conversation_id" if "parent_conversation_id" in columns else "NULL"
+      return conn.execute(f"SELECT conversation_id, last_modified_time, {parent} FROM conversation_summaries").fetchall()
+    finally:
+      conn.close()
+  except sqlite3.Error:
+    problems.append("summaries")
+    return []
+
+
+def session_roots():
+  roots = pi_session_roots()
+  openclaw = Path(os.environ.get("OPENCLAW_STATE_DIR") or (Path.home() / ".openclaw"))
+  try:
+    roots.extend(sorted(child / "sessions" for child in (openclaw / "agents").iterdir() if child.is_dir()))
+  except OSError:
+    pass
+  return canonical_roots(roots)
+
+
+def pi_billed_here(provider, model, entry):
+  return provider == "google-antigravity"
+
+
+def opencode_billed_here(provider, model, entry):
+  return provider.startswith("google") and model.startswith("antigravity-")
+
+
+def harness_rows(problems):
+  pi_rows, pi_complete = scan_pi_sessions(r'"provider"\s*:\s*"google-antigravity"', pi_billed_here, session_roots())
+  db_rows, db_complete = scan_opencode(["google"], opencode_billed_here)
+  if not pi_complete:
+    problems.append("sessions")
+  if not db_complete:
+    problems.append("opencode")
+  return pi_rows + db_rows
+
+
+def add_model_bucket(bucket, model, inp, out, cache_r, cache_w):
+  entry = bucket.setdefault(model, {"input": 0, "output": 0, "cache": 0, "total": 0})
+  entry["input"] += int(inp)
+  entry["output"] += int(out)
+  entry["cache"] += int(cache_r + cache_w)
+  entry["total"] += int(inp + out + cache_r + cache_w)
+
+
+def local_stats(roots, session_start, weekly_start, now, problems=None):
+  problems = [] if problems is None else problems
+  stats = Stats()
+  seen_conversations = set()
+
+  local_now = now.astimezone()
+  month_begin = local_now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+  today_begin = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+  month_prefix = local_now.strftime("%Y-%m-")
+
+  month_days = {}
+  month_prompts = {}
+  period_models = {"session": {}, "window": {}, "today": {}, "month": {}}
+
+  for root in roots:
+    summaries = conversation_summaries(root, problems)
+    parents = {str(conversation): str(parent) for conversation, _, parent in summaries if conversation and parent}
+
+    def session_of(conversation):
+      conversation, seen = str(conversation), set()
+      while conversation in parents and conversation not in seen:
+        seen.add(conversation)
+        conversation = parents[conversation]
+      return conversation
+
+    has_history = (root / "history.jsonl").is_file()
+    if has_history:
+      for entry in history_entries(root, problems):
+        day = local_day(entry.get("timestamp"))
+        if not day:
+          continue
+        conversation = entry.get("conversationId") or entry.get("conversation_id") or entry.get("sessionId")
+        stats.add_prompts(day, session_of(conversation) if conversation else None)
+        if day.startswith(month_prefix):
+          month_prompts[day] = month_prompts.get(day, 0) + 1
+
+    for conversation, modified, _ in summaries:
+      if conversation:
+        stats.add_prompts(stats.today if local_day(modified) == stats.today else None, session_of(conversation), 0)
+
+    brain = root / "brain"
+    if not brain.is_dir():
+      continue
+    for transcript in brain.glob("*/.system_generated/logs/transcript.jsonl"):
+      cid = transcript.parent.parent.parent.name
+      if cid in seen_conversations:
+        continue
+      seen_conversations.add(cid)
+      try:
+        lines = transcript.read_text(encoding="utf-8", errors="ignore").splitlines()
+      except OSError:
+        problems.append(str(transcript))
+        continue
+      current = ""
+      for line in lines:
+        try:
+          step = json.loads(line)
+        except ValueError:
+          continue
+        if not isinstance(step, dict):
+          continue
+        when = parse_time(step.get("created_at") or step.get("timestamp"))
+        day = local_day(when) if when else ""
+        if not has_history and step.get("type") == "USER_INPUT" and step.get("source") == "USER_EXPLICIT":
+          if day:
+            stats.add_prompts(day, session_of(cid))
+            if day.startswith(month_prefix):
+              month_prompts[day] = month_prompts.get(day, 0) + 1
+        current = step_model(step) or selected_model(step) or current
+        tokens = step_tokens(step)
+        if not tokens or not any(tokens):
+          continue
+        model_id = current or "unknown"
+        stats.add(day or None, None, model_id, *tokens, prompts=0)
+        if when:
+          if when >= month_begin:
+            add_model_bucket(period_models["month"], model_id, *tokens)
+            if day.startswith(month_prefix):
+              month_days[day] = month_days.get(day, 0) + int(sum(tokens))
+          if when >= today_begin:
+            add_model_bucket(period_models["today"], model_id, *tokens)
+          if weekly_start and when >= weekly_start:
+            add_model_bucket(period_models["window"], model_id, *tokens)
+          if session_start and when >= session_start:
+            add_model_bucket(period_models["session"], model_id, *tokens)
+
+  for row in harness_rows(problems):
+    model_id = model_key(row.model) or "unknown"
+    stats.add_row(row, model_id)
+    if row.day and row.day.startswith(month_prefix):
+      tot = int(row.input_tokens + row.output_tokens + row.cache_read_tokens + row.cache_write_tokens)
+      month_days[row.day] = month_days.get(row.day, 0) + tot
+      month_prompts[row.day] = month_prompts.get(row.day, 0) + 1
+      add_model_bucket(period_models["month"], model_id, row.input_tokens, row.output_tokens, row.cache_read_tokens, row.cache_write_tokens)
+      if row.day == stats.today:
+        add_model_bucket(period_models["today"], model_id, row.input_tokens, row.output_tokens, row.cache_read_tokens, row.cache_write_tokens)
+
+  all_month_dates = sorted(set(month_days) | set(month_prompts))
+  month_day_list = [
+    {"date": d, "tokens": month_days.get(d, 0), "prompts": month_prompts.get(d, 0)}
+    for d in all_month_dates
+  ]
+  tokens_in_session = sum(v["total"] for v in period_models["session"].values())
+  tokens_in_window = sum(v["total"] for v in period_models["window"].values())
+  tokens_in_month = sum(v["total"] for v in period_models["month"].values())
+
+  periods = {
+    "today": {
+      "startMs": round(today_begin.timestamp() * 1000),
+      "endMs": round(now.timestamp() * 1000),
+      "byModel": period_models["today"],
+    },
+    "month": {
+      "startMs": round(month_begin.timestamp() * 1000),
+      "endMs": round(now.timestamp() * 1000),
+      "byModel": period_models["month"],
+    },
+  }
+  if weekly_start:
+    periods["window"] = {
+      "startMs": round(weekly_start.timestamp() * 1000),
+      "endMs": round((weekly_start + dt.timedelta(seconds=WEEK_SEC)).timestamp() * 1000),
+      "byModel": period_models["window"],
+    }
+  if session_start:
+    periods["session"] = {
+      "startMs": round(session_start.timestamp() * 1000),
+      "endMs": round((session_start + dt.timedelta(seconds=SESSION_SEC)).timestamp() * 1000),
+      "byModel": period_models["session"],
+    }
+
+  snapshot = stats.snapshot()
+  return {
+    "hasLocalStats": snapshot["totalPrompts"] > 0 or bool(stats.sessions) or bool(snapshot["modelUsage"]),
+    "monthDays": month_day_list,
+    "periods": periods,
+    "tokensInSession": tokens_in_session,
+    "tokensInWindow": tokens_in_window,
+    "tokensInMonth": tokens_in_month,
+    **snapshot,
+  }
+
+
+def cached_local_stats(roots, session_start, weekly_start, now, max_age):
+  def scan():
+    problems = []
+    stats = local_stats(roots, session_start, weekly_start, now, problems)
+    return stats, not problems
+
+  # Key includes window starts (rounded to 10m) so a new window triggers a fresh bucket split.
+  s_key = str(round(session_start.timestamp() / 600)) if session_start else "none"
+  w_key = str(round(weekly_start.timestamp() / 600)) if weekly_start else "none"
+  data = cached_scan(f"{AGENT_ID}-v3", [*roots, Path(f"{s_key}-{w_key}"), opencode_db(), *session_roots()], max_age, scan)
+  return data
+
+
+def is_idle_session(percent, resets, fetched_ref):
+  """A 5h bucket at 0% whose resetTime tracks fetchedAt + 5h has not started yet."""
+  return is_idle_window(percent, resets, SESSION_SEC, fetched_ref)
+
+
+def main():
+  parser = argparse.ArgumentParser()
+  parser.add_argument("--force", action="store_true")
+  parser.add_argument("--limits-only", action="store_true")
+  args = parser.parse_args()
+
+  now = datetime.now(timezone.utc)
+  roots = agy_roots()
+  entries = logins()
+
+  # Fetch/read limits first so we know exact window start timestamps for period bucketing.
+  limits = collect_limits(entries, args.force) if entries else {
+    "limits": [], "thirdPartyLimits": [], "tierLabel": "", "usageStatusText": "",
+    "authHelpText": "", "live": False, "fetchedAtMs": 0, "retryAdvised": False,
+    "email": "", "tokenSource": "",
+  }
+
+  fetched_ref = datetime.fromtimestamp(limits["fetchedAtMs"] / 1000.0, timezone.utc) if limits["fetchedAtMs"] else now
+  raw_session = next((l for l in limits["limits"] if l.get("title") == "Session"), None)
+  raw_weekly = next((l for l in limits["limits"] if l.get("title") == "Weekly"), None)
+
+  session_obj = None
+  session_start = None
+  if raw_session:
+    resets = parse_time(raw_session.get("resetsAt"))
+    idle = is_idle_session(float(raw_session.get("percent") or 0.0), resets, fetched_ref)
+    elapsed = 0.0
+    if resets and not idle:
+      session_start = resets - dt.timedelta(seconds=SESSION_SEC)
+      elapsed = min(1.0, max(0.0, (now - session_start).total_seconds() / SESSION_SEC))
+    session_obj = {
+      "percent": raw_session["percent"],
+      "resetsAt": "" if idle else (raw_session.get("resetsAt") or ""),
+      "elapsedFraction": round(elapsed, 4),
+      "windowSeconds": SESSION_SEC,
+      "idle": idle,
+    }
+
+  weekly_obj = None
+  weekly_start = None
+  if raw_weekly:
+    resets = parse_time(raw_weekly.get("resetsAt"))
+    elapsed = 0.0
+    if resets:
+      weekly_start = resets - dt.timedelta(seconds=WEEK_SEC)
+      elapsed = min(1.0, max(0.0, (now - weekly_start).total_seconds() / WEEK_SEC))
+    weekly_obj = {
+      "percent": raw_weekly["percent"],
+      "resetsAt": raw_weekly.get("resetsAt") or "",
+      "elapsedFraction": round(elapsed, 4),
+      "windowSeconds": WEEK_SEC,
+    }
+
+  third_party = []
+  for item in limits.get("thirdPartyLimits") or []:
+    entry_tp = dict(item)
+    resets = parse_time(entry_tp.get("resetsAt"))
+    is_w = entry_tp.get("kind") == "weekly"
+    span = WEEK_SEC if is_w else SESSION_SEC
+    idle = (not is_w) and is_idle_session(float(entry_tp.get("percent") or 0.0), resets, fetched_ref)
+    elapsed = 0.0
+    if resets and not idle:
+      elapsed = min(1.0, max(0.0, (now - (resets - dt.timedelta(seconds=span))).total_seconds() / span))
+    entry_tp["windowSeconds"] = span
+    entry_tp["elapsedFraction"] = round(elapsed, 4)
+    entry_tp["idle"] = idle
+    if idle:
+      entry_tp["resetsAt"] = ""
+    third_party.append(entry_tp)
+
+  stats = cached_local_stats(roots, session_start, weekly_start, now, scan_max_age(args.force, args.limits_only))
+  ready = bool(entries) or bool(stats.get("hasLocalStats"))
+
+  weekly_pace = compute_pace(weekly_obj, "weekly", WEEK_SEC, limits["fetchedAtMs"], now) if weekly_obj else None
+  session_pace = compute_pace(session_obj, "session", SESSION_SEC, limits["fetchedAtMs"], now) if (session_obj and not session_obj.get("idle")) else None
+  pace_obj = weekly_pace or session_pace
+
+  tier = limits["tierLabel"]
+  primary = next((e for e in entries if e["source"] in ("t3", "agy")), None)
+  if not tier and primary and primary["authMethod"] == "enterprise":
+    tier = "Enterprise"
+  elif not tier and primary and primary["authMethod"] in ("cloud", "vertex"):
+    tier = "Cloud"
+
+  record = base_record(
+    AGENT_ID, AGENT_NAME,
+    ready=ready,
+    dashboard=True,
+    email=limits.get("email") or "",
+    tokenSource=limits.get("tokenSource") or "",
+    openSessions=open_sessions(),
+    tierLabel=tier,
+    usageStatusText=limits["usageStatusText"],
+    authHelpText=limits["authHelpText"],
+    limits=limits["limits"],
+    thirdPartyLimits=third_party,
+    session=session_obj,
+    weekly=weekly_obj,
+    pace=pace_obj,
+    sessionPace=session_pace,
+    limitsStale=not limits["live"] and bool(limits["limits"]),
+    limitsFetchedAt=limits["fetchedAtMs"],
+    retryAdvised=limits["retryAdvised"],
+  )
+  record.update(stats)
+  emit(record)
+
+
+if __name__ == "__main__":
+  main()

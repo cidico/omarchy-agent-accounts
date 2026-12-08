@@ -250,6 +250,7 @@ Item {
       authHelpText: String(record.authHelpText || ""),
 
       limits: Array.isArray(record.limits) ? record.limits : [],
+      limitsFetchedAt: numberValue(record.limitsFetchedAt),
       tierLabel: String(record.tierLabel || ""),
       balance: balanceValue(record.balance),
 
@@ -259,6 +260,22 @@ Item {
       recommended: String(record.recommended || ""),
       allExhausted: record.allExhausted === true,
       recommendationReason: String(record.recommendationReason || ""),
+
+      // Rich single-account dashboard agents (Antigravity).
+      dashboard: record.dashboard === true,
+      email: String(record.email || ""),
+      tokenSource: String(record.tokenSource || ""),
+      openSessions: numberValue(record.openSessions),
+      session: record.session || null,
+      weekly: record.weekly || null,
+      thirdPartyLimits: Array.isArray(record.thirdPartyLimits) ? record.thirdPartyLimits : [],
+      pace: record.pace || null,
+      sessionPace: record.sessionPace || null,
+      tokensInSession: numberValue(record.tokensInSession),
+      tokensInWindow: numberValue(record.tokensInWindow),
+      tokensInMonth: numberValue(record.tokensInMonth),
+      monthDays: Array.isArray(record.monthDays) ? record.monthDays : [],
+      periods: record.periods || ({}),
 
       todayPrompts: numberValue(record.todayPrompts),
       todaySessions: numberValue(record.todaySessions),
@@ -303,6 +320,7 @@ Item {
   function modelWordCase(word) {
     if (word === "gpt") return "GPT"
     if (word === "deepseek") return "DeepSeek"
+    if (word === "xhigh") return "XHigh"
     return word.charAt(0).toUpperCase() + word.slice(1)
   }
 
